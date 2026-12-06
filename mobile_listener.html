@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Audio Forwarder</title>
+  <style>
+    :root { color-scheme: dark; font: 1rem system-ui, sans-serif; background: #15191c; color: #eef1ed; }
+    body { margin: 0; padding: 2rem 1.25rem; }
+    main { max-width: 30rem; margin: 10vh auto 0; }
+    h1 { font-size: clamp(2rem, 8vw, 3rem); margin: 0 0 0.75rem; }
+    p { color: #bcc7c3; line-height: 1.5; }
+    button { width: 100%; margin-top: 1rem; padding: 0.9rem; border: 0; border-radius: 0.65rem;
+      font: inherit; font-weight: 700; color: #142019; background: #b4e0c1; }
+    button:disabled { opacity: 0.6; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Audio Forwarder</h1>
+    <p>Connect your headphones to this device, then start listening.</p>
+    <button id="listen" type="button">Start listening</button>
+    <p id="status" role="status">Ready to connect</p>
+  </main>
+  <script>
+    const button = document.querySelector('#listen');
+    const status = document.querySelector('#status');
+    const sources = new Map();
+    const batchSeconds = 0.06;
+    const startLead = 0.17;
+    const maxLead = 0.4;
+    let audio, output, socket;
+
+    function stop(message) {
+      if (socket) {
+        socket.onclose = null;
+        socket.close();
+        socket = null;
+      }
+      audio?.close();
+      audio = null;
+      sources.clear();
+      status.textContent = message;
+      button.textContent = 'Start listening';
+      button.disabled = false;
+    }
+
+    function updateSources(message) {
+      const active = JSON.parse(message).sources;
+      for (const id of sources.keys()) {
+        if (!(id in active)) sources.delete(id);
+      }
+      for (const [id, [rate, channels]] of Object.entries(active)) {
+        if (!sources.has(id)) {
+          sources.set(id, {rate, channels, next: 0, blocks: [], frames: 0});
+        }
+      }
+      const count = sources.size;
+      output.gain.setTargetAtTime(0.8 / Math.max(1, count), audio.currentTime, 0.02);
+      status.textContent = count === 0 ? 'Waiting for audio sources' :
+        `${count} audio ${count === 1 ? 'source' : 'sources'} connected`;
+    }
+
+    function play(data) {
+      if (audio.state !== 'running' || data.byteLength <= 4) return;
+      const pcm = new DataView(data);
+      const source = sources.get(String(pcm.getUint32(0, true)));
+      if (!source) return;
+      const frames = (pcm.byteLength - 4) / (2 * source.channels);
+      if (!Number.isInteger(frames)) return;
+
+      source.blocks.push({pcm, frames});
+      source.frames += frames;
+      if (source.frames < source.rate * batchSeconds) return;
+
+      const blocks = source.blocks;
+      const totalFrames = source.frames;
+      source.blocks = [];
+      source.frames = 0;
+      const current = audio.currentTime;
+      const lead = source.next - current;
+      if (lead > maxLead) return;
+      const recovering = lead < 0.005;
+      const when = recovering ? current + startLead : source.next;
+      const fadeFrames = Math.max(1, Math.round(source.rate * 0.005));
+      const buffer = audio.createBuffer(source.channels, totalFrames, source.rate);
+      for (let channel = 0; channel < source.channels; channel++) {
+        const samples = buffer.getChannelData(channel);
+        let offset = 0;
+        for (const block of blocks) {
+          for (let frame = 0; frame < block.frames; frame++, offset++) {
+            const byte = 4 + 2 * (frame * source.channels + channel);
+            const fade = recovering && offset < fadeFrames ? offset / fadeFrames : 1;
+            samples[offset] = fade * block.pcm.getInt16(byte, true) / 32768;
+          }
+        }
+      }
+
+      // Correct small differences between the sender and playback clocks.
+      let speed = 1;
+      if (!recovering && lead < 0.12) speed = 0.995;
+      if (lead > 0.22) speed = 1.005;
+      const voice = audio.createBufferSource();
+      voice.buffer = buffer;
+      voice.playbackRate.setValueAtTime(speed, when);
+      voice.connect(output);
+      voice.start(when);
+      source.next = when + buffer.duration / speed;
+    }
+
+    button.onclick = async () => {
+      if (audio) {
+        stop('Playback stopped');
+        return;
+      }
+      button.disabled = true;
+      status.textContent = 'Connecting…';
+      try {
+        const Audio = window.AudioContext || window.webkitAudioContext;
+        audio = new Audio();
+        await audio.resume();
+        output = audio.createGain();
+        output.connect(audio.destination);
+        socket = new WebSocket(`ws://${location.host}/listen`, 'pcm-listener');
+        socket.binaryType = 'arraybuffer';
+        socket.onmessage = ({data}) => {
+          if (typeof data === 'string') updateSources(data);
+          else play(data);
+        };
+        socket.onclose = () => stop('Disconnected. Tap Start listening to retry.');
+        button.textContent = 'Stop listening';
+        button.disabled = false;
+      } catch (error) {
+        stop(`Could not start audio: ${error.message}`);
+      }
+    };
+  </script>
+</body>
+</html>
